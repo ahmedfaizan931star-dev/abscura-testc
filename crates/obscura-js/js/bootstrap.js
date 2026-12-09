@@ -10189,21 +10189,43 @@ globalThis.ResizeObserver = class ResizeObserver {
 };
 
 if (typeof TextEncoder === 'undefined') {
+  const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+  const typedArrayTag = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
+  const typedArrayLength = Object.getOwnPropertyDescriptor(typedArray, 'length').get;
   globalThis.TextEncoder = class TextEncoder {
     get encoding() { return 'utf-8'; }
-    encode(str) {
-      str = String(str);
-      const buf = [];
-      for (let i = 0; i < str.length; i++) {
-        let c = str.charCodeAt(i);
-        if (c < 0x80) buf.push(c);
-        else if (c < 0x800) { buf.push(0xC0|(c>>6), 0x80|(c&0x3F)); }
-        else if (c < 0xD800 || c >= 0xE000) { buf.push(0xE0|(c>>12), 0x80|((c>>6)&0x3F), 0x80|(c&0x3F)); }
-        else { c = 0x10000 + (((c & 0x3FF) << 10) | (str.charCodeAt(++i) & 0x3FF)); buf.push(0xF0|(c>>18), 0x80|((c>>12)&0x3F), 0x80|((c>>6)&0x3F), 0x80|(c&0x3F)); }
-      }
-      return new Uint8Array(buf);
+    encode(str = '') {
+      return __obscuraCore.encode(`${str}`);
     }
-    encodeInto(str, dest) { const enc = this.encode(str); dest.set(enc.slice(0, dest.length)); return { read: str.length, written: Math.min(enc.length, dest.length) }; }
+    encodeInto(str, dest) {
+      if (arguments.length < 2) throw new TypeError('encodeInto requires a source and destination');
+      str = `${str}`;
+      if (typedArrayTag.call(dest) !== 'Uint8Array') throw new TypeError('Expected Uint8Array');
+      const capacity = typedArrayLength.call(dest);
+      let read = 0, written = 0;
+      while (read < str.length && written < capacity) {
+        let cp = str.codePointAt(read);
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        const size = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp <= 0xFFFF ? 3 : 4;
+        if (size > capacity - written) break;
+        if (size === 1) {
+          dest[written++] = cp;
+        } else {
+          if (size === 4) {
+            dest[written++] = 0xF0 | (cp >> 18);
+            dest[written++] = 0x80 | ((cp >> 12) & 63);
+          } else if (size === 3) {
+            dest[written++] = 0xE0 | (cp >> 12);
+          } else {
+            dest[written++] = 0xC0 | (cp >> 6);
+          }
+          if (size >= 3) dest[written++] = 0x80 | ((cp >> 6) & 63);
+          dest[written++] = 0x80 | (cp & 63);
+        }
+        read += cp > 0xFFFF ? 2 : 1;
+      }
+      return { read, written };
+    }
   };
 }
 if (typeof TextDecoder === 'undefined') {
@@ -12952,18 +12974,28 @@ if (typeof URLSearchParams === "undefined") globalThis.URLSearchParams = class U
     // application/x-www-form-urlencoded percent-decoding: decode each valid %XX
     // byte, leave invalid escapes literal (decodeURIComponent throws on the whole
     // string instead), '+' -> space, then UTF-8 decode the resulting bytes.
-    s = String(s);
-    const out = [];
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if (c === 0x2B) { out.push(0x20); }
-      else if (c === 0x25 && i + 2 < s.length) {
-        const a = _hexv(s.charCodeAt(i + 1)), b = _hexv(s.charCodeAt(i + 2));
-        if (a >= 0 && b >= 0) { out.push(a * 16 + b); i += 2; } else { out.push(c); }
-      } else if (c < 0x80) { out.push(c); }
-      else { const e = new TextEncoder().encode(s[i]); for (let j = 0; j < e.length; j++) out.push(e[j]); }
+    s = String(s).toWellFormed();
+    if (s.includes('+')) s = s.replace(/\+/g, ' ');
+    if (!s.includes('%')) return s;
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      // Decode valid triplets even when a neighboring escape is malformed.
+      const bytes = __obscuraCore.encode(s);
+      let written = 0;
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] === 0x25 && i + 2 < bytes.length) {
+          const high = _hexv(bytes[i + 1]), low = _hexv(bytes[i + 2]);
+          if (high >= 0 && low >= 0) {
+            bytes[written++] = (high << 4) | low;
+            i += 2;
+            continue;
+          }
+        }
+        bytes[written++] = bytes[i];
+      }
+      return new TextDecoder('utf-8', {ignoreBOM: true}).decode(bytes.subarray(0, written));
     }
-    try { return new TextDecoder().decode(new Uint8Array(out)); } catch (e) { return s; }
   }
   _parseString(s){
     s = String(s).replace(/^\?/, "");

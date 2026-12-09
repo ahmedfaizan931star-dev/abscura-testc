@@ -5082,7 +5082,59 @@ pub(crate) fn parse_color(value: &str) -> Option<[u8; 4]> {
 }
 
 fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
+    parse_nested_color(value, dark_scheme, 0)
+}
+
+fn parse_hex_color(digits: &[u8]) -> Option<[u8; 4]> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut rgba = [255; 4];
+    match digits.len() {
+        3 | 4 => {
+            for (channel, &digit) in rgba.iter_mut().zip(digits) {
+                *channel = nibble(digit)? * 17;
+            }
+        }
+        6 | 8 => {
+            for (channel, pair) in rgba.iter_mut().zip(digits.chunks_exact(2)) {
+                *channel = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+            }
+        }
+        _ => return None,
+    }
+    Some(rgba)
+}
+
+fn parse_function_alpha(parts: &[&str]) -> Option<u8> {
+    match parts {
+        [_, _, _] => Some(255),
+        [_, _, _, token] => {
+            let alpha = if let Some(percent) = token.strip_suffix('%') {
+                percent.parse::<f32>().ok()? / 100.0
+            } else {
+                token.parse::<f32>().ok()?
+            };
+            alpha.is_finite().then(|| (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+        }
+        _ => None,
+    }
+}
+
+fn parse_nested_color(value: &str, dark_scheme: bool, depth: usize) -> Option<[u8; 4]> {
+    if depth >= 64 {
+        return None;
+    }
     let raw = value.trim();
+    if raw.starts_with('#') {
+        let digits = raw.split_whitespace().next()?.strip_prefix('#')?.as_bytes();
+        return parse_hex_color(digits);
+    }
     // CSS Color 5 `light-dark(light, dark)` selects by the used color scheme.
     // Obscura currently exposes the default/light scheme, so return the first
     // branch. Both branches still have to be complete valid colors: accepting
@@ -5103,8 +5155,8 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
         {
             return None;
         }
-        let light = parse_color_for_scheme(arguments[0].trim(), dark_scheme)?;
-        let dark = parse_color_for_scheme(arguments[1].trim(), dark_scheme)?;
+        let light = parse_nested_color(arguments[0].trim(), dark_scheme, depth + 1)?;
+        let dark = parse_nested_color(arguments[1].trim(), dark_scheme, depth + 1)?;
         return Some(if dark_scheme { dark } else { light });
     }
     // CSS custom property with a fallback: var(--name, <fallback>). We cannot
@@ -5112,7 +5164,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     if let Some(rest) = raw.strip_prefix("var(") {
         let inner = rest.strip_suffix(')').unwrap_or(rest);
         if let Some((_, fallback)) = inner.split_once(',') {
-            return parse_color_for_scheme(fallback.trim(), dark_scheme);
+            return parse_nested_color(fallback.trim(), dark_scheme, depth + 1);
         }
         return None;
     }
@@ -5123,7 +5175,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     {
         let inner = rest.strip_suffix(')').unwrap_or(rest);
         let parts: Vec<&str> = inner
-            .split([',', '/', ' '])
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
             .filter(|p| !p.trim().is_empty())
             .collect();
         if parts.len() >= 3 {
@@ -5142,11 +5194,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
             let r = c(parts[0])?;
             let g = c(parts[1])?;
             let b = c(parts[2])?;
-            let a = parts
-                .get(3)
-                .and_then(|s| s.trim().parse::<f32>().ok())
-                .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
-                .unwrap_or(255);
+            let a = parse_function_alpha(&parts)?;
             return Some([r, g, b, a]);
         }
         return None;
@@ -5158,7 +5206,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     {
         let inner = rest.strip_suffix(')').unwrap_or(rest);
         let parts: Vec<&str> = inner
-            .split([',', '/', ' '])
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
             .filter(|p| !p.trim().is_empty())
             .collect();
         if parts.len() >= 3 {
@@ -5169,18 +5217,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                 .ok()?;
             let s = parts[1].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
             let l = parts[2].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
-            let a = parts
-                .get(3)
-                .and_then(|s| s.trim().trim_end_matches('%').parse::<f32>().ok())
-                .map(|v| {
-                    if parts[3].contains('%') {
-                        (v * 2.55).round()
-                    } else {
-                        (v * 255.0).round()
-                    }
-                    .clamp(0.0, 255.0) as u8
-                })
-                .unwrap_or(255);
+            let a = parse_function_alpha(&parts)?;
             return Some(hsl_to_rgba(h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0), a));
         }
         return None;
@@ -5241,9 +5278,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     // color-mix(in <space>, c1 p1%, c2 p2%) - Tailwind v4 uses this pervasively,
     // usually `color-mix(in oklab, <color> N%, transparent)` to apply opacity.
     if lower_full.starts_with("color-mix(") {
-        let inner = raw
-            [raw.to_ascii_lowercase().find("color-mix(").unwrap() + "color-mix(".len()..]
-            .trim_end();
+        let inner = raw["color-mix(".len()..].trim_end();
         let inner = inner.strip_suffix(')').unwrap_or(inner);
         let args = split_top_commas(inner);
         if args.len() >= 3 {
@@ -5252,11 +5287,11 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                 if let Some(idx) = s.rfind(char::is_whitespace) {
                     let tail = s[idx + 1..].trim();
                     if let Some(p) = tail.strip_suffix('%').and_then(|x| x.parse::<f32>().ok()) {
-                        return parse_color_for_scheme(s[..idx].trim(), dark_scheme)
+                        return parse_nested_color(s[..idx].trim(), dark_scheme, depth + 1)
                             .map(|c| (c, Some(p / 100.0)));
                     }
                 }
-                parse_color_for_scheme(s, dark_scheme).map(|c| (c, None))
+                parse_nested_color(s, dark_scheme, depth + 1).map(|c| (c, None))
             };
             if let (Some((c1, p1)), Some((c2, p2))) = (parse_arg(args[1]), parse_arg(args[2])) {
                 let (w1, w2) = match (p1, p2) {
@@ -5297,36 +5332,6 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     }
 
     let v = value.split_whitespace().next()?.to_ascii_lowercase();
-    if let Some(h) = v.strip_prefix('#') {
-        let (r, g, b, a) = match h.len() {
-            3 => (
-                u8::from_str_radix(&h[0..1].repeat(2), 16).ok()?,
-                u8::from_str_radix(&h[1..2].repeat(2), 16).ok()?,
-                u8::from_str_radix(&h[2..3].repeat(2), 16).ok()?,
-                255u8,
-            ),
-            4 => (
-                u8::from_str_radix(&h[0..1].repeat(2), 16).ok()?,
-                u8::from_str_radix(&h[1..2].repeat(2), 16).ok()?,
-                u8::from_str_radix(&h[2..3].repeat(2), 16).ok()?,
-                u8::from_str_radix(&h[3..4].repeat(2), 16).ok()?,
-            ),
-            6 => (
-                u8::from_str_radix(&h[0..2], 16).ok()?,
-                u8::from_str_radix(&h[2..4], 16).ok()?,
-                u8::from_str_radix(&h[4..6], 16).ok()?,
-                255u8,
-            ),
-            8 => (
-                u8::from_str_radix(&h[0..2], 16).ok()?,
-                u8::from_str_radix(&h[2..4], 16).ok()?,
-                u8::from_str_radix(&h[4..6], 16).ok()?,
-                u8::from_str_radix(&h[6..8], 16).ok()?,
-            ),
-            _ => return None,
-        };
-        return Some([r, g, b, a]);
-    }
     match v.as_str() {
         "white" => Some([255, 255, 255, 255]),
         "black" => Some([0, 0, 0, 255]),
@@ -8888,6 +8893,19 @@ fn split_ws_paren(s: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_tokens_and_percentage_alpha() {
+        assert_eq!(parse_color("#aBcD"), Some([170, 187, 204, 221]));
+        assert_eq!(parse_color("#aBCDef80"), Some([171, 205, 239, 128]));
+        assert_eq!(parse_color("#雪"), None);
+        assert_eq!(parse_color("rgb(255 0 0 / 50%)"), Some([255, 0, 0, 128]));
+        assert_eq!(parse_color("hsl(0 100% 50% / 0%)"), Some([255, 0, 0, 0]));
+        assert_eq!(parse_color("rgb(1 2 3 / invalid)"), None);
+        let nested = format!("{}red{}", "var(--x,".repeat(70), ")".repeat(70));
+        assert_eq!(parse_color(&nested), None);
+    }
+
 
     #[test]
     fn functional_flex_basis_owners_follow_winning_declarations() {
