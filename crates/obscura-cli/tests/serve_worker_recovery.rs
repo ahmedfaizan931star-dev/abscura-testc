@@ -16,18 +16,9 @@ impl Drop for Server {
     }
 }
 
-fn workers(parent: u32) -> Vec<u32> {
-    let root = format!("/proc/{parent}/task");
-    let mut children = Vec::new();
-    for task in std::fs::read_dir(root).unwrap() {
-        if let Ok(ids) = std::fs::read_to_string(task.unwrap().path().join("children")) {
-            children.extend(ids.split_whitespace().map(|id| id.parse::<u32>().unwrap()));
-        }
-    }
-    children.sort_unstable();
-    children.dedup();
-    children
-}
+#[path = "support/worker_pids.rs"]
+mod worker_pids;
+use worker_pids::workers;
 
 fn discovery(port: u16) -> std::io::Result<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;

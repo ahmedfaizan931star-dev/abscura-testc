@@ -13,6 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+#[path = "support/worker_pids.rs"]
+mod worker_pids;
+
 struct Server(Child, u16);
 
 impl Server {
@@ -36,15 +39,7 @@ impl Server {
     }
 
     fn workers(&self) -> Vec<u32> {
-        let mut children = Vec::new();
-        for task in std::fs::read_dir(format!("/proc/{}/task", self.0.id())).unwrap() {
-            if let Ok(ids) = std::fs::read_to_string(task.unwrap().path().join("children")) {
-                children.extend(ids.split_whitespace().map(|id| id.parse::<u32>().unwrap()));
-            }
-        }
-        children.sort_unstable();
-        children.dedup();
-        children
+        worker_pids::workers(self.0.id())
     }
 
     /// Wait until exactly `count` workers exist and none of `gone` is alive.
