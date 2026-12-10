@@ -1241,3 +1241,197 @@ fn webgl_pixel_storage_and_active_texture_convert_webidl_arguments() {
         return rows;
     })()"#).unwrap(),json!([8,0,8,1281,false,0,true,0,true,0,true,1280,"TypeError","TypeError"]));
 }
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_float_uniforms_and_matrices_render_exact_pixels() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl',{preserveDrawingBuffer:true,antialias:false});
+        const program=gl.createProgram(), compiled=[];
+        for(const [type,source] of [
+            [gl.VERTEX_SHADER,'attribute vec2 position; uniform mat4 transform; void main(){gl_Position=transform*vec4(position,0.,1.);}'],
+            [gl.FRAGMENT_SHADER,`precision mediump float;
+                uniform float scalar[2]; uniform vec2 pair[2]; uniform vec3 triple[2]; uniform vec4 quad[2];
+                uniform mat2 matrix2; uniform mat3 matrix3;
+                void main(){bool ok=scalar[0]==1. && scalar[1]==2.
+                    && all(equal(pair[0],vec2(1.,2.))) && all(equal(pair[1],vec2(3.,4.)))
+                    && all(equal(triple[0],vec3(1.,2.,3.))) && all(equal(triple[1],vec3(4.,5.,6.)))
+                    && all(equal(quad[0],vec4(1.,2.,3.,4.))) && all(equal(quad[1],vec4(5.,6.,7.,8.)))
+                    && all(equal(matrix2[0],vec2(1.,2.))) && all(equal(matrix2[1],vec2(3.,4.)))
+                    && all(equal(matrix3[0],vec3(1.,0.,0.))) && all(equal(matrix3[1],vec3(0.,1.,0.)))
+                    && all(equal(matrix3[2],vec3(0.,0.,1.)));
+                    gl_FragColor=ok?vec4(0.,1.,0.,1.):vec4(1.,0.,0.,1.);}`]
+        ]) {const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);
+            compiled.push(gl.getShaderParameter(shader,gl.COMPILE_STATUS));gl.attachShader(program,shader);}
+        gl.linkProgram(program);gl.useProgram(program);
+        const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+        gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+        const position=gl.getAttribLocation(program,'position');gl.vertexAttribPointer(position,2,gl.FLOAT,false,0,0);gl.enableVertexAttribArray(position);
+        const loc=name=>gl.getUniformLocation(program,name);
+        gl.uniform1f(loc('scalar[0]'),1);gl.uniform1fv(loc('scalar[1]'),new Float32Array([2]));
+        gl.uniform2fv(loc('pair[0]'),[1,2,0,0]);gl.uniform2f(loc('pair[1]'),3,4);
+        gl.uniform3fv(loc('triple[0]'),new Float32Array([1,2,3,0,0,0]));gl.uniform3f(loc('triple[1]'),4,5,6);
+        gl.uniform4fv(loc('quad[0]'),[1,2,3,4,0,0,0,0]);gl.uniform4f(loc('quad[1]'),5,6,7,8);
+        const matrix2=new Float32Array([99,1,2,3,4,99]).subarray(1,5);
+        matrix2[Symbol.iterator]=()=>{throw Error('typed-array iterator must not be called');};
+        Object.defineProperties(matrix2,{length:{value:1},byteOffset:{value:0},byteLength:{value:4},buffer:{value:new ArrayBuffer(4)}});
+        gl.uniformMatrix2fv(loc('matrix2'),false,matrix2);
+        gl.uniformMatrix3fv(loc('matrix3'),false,[1,0,0,0,1,0,0,0,1]);
+        gl.uniformMatrix4fv(loc('transform'),false,new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]));
+        gl.drawArrays(gl.TRIANGLES,0,3);
+        const pixels=new Uint8Array(4);gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        return [compiled,gl.getProgramParameter(program,gl.LINK_STATUS),Array.from(pixels),gl.getError(),gl.isContextLost()];
+    })()"#).unwrap(),json!([[true,true],true,[0,255,0,255],0,false]));
+    let region = obscura_js::CaptureRegion::new(0., 0., 4., 4., 1.);
+    let (width, height, pixels) = runtime
+        .screenshot_prepared_region_raster_with_surface_color(region, [255; 4])
+        .unwrap();
+    assert_eq!((width, height), (4, 4));
+    assert_eq!(pixels, [0, 255, 0, 255].repeat(16));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_float_uniforms_validate_conversion_lengths_and_locations() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl');
+        function program(g){const p=g.createProgram();for(const [type,source] of [
+            [g.VERTEX_SHADER,'void main(){gl_Position=vec4(0.,0.,0.,1.);}'],
+            [g.FRAGMENT_SHADER,'precision mediump float; uniform vec4 color; uniform mat2 matrix; void main(){gl_FragColor=color+vec4(matrix[0],matrix[1]);}']
+        ]){const s=g.createShader(type);g.shaderSource(s,source);g.compileShader(s);g.attachShader(p,s);}g.linkProgram(p);return p;}
+        const p=program(gl);gl.useProgram(p);const color=gl.getUniformLocation(p,'color'),matrix=gl.getUniformLocation(p,'matrix'),out={};
+        function probe(name,fn){try{fn();out[name]=gl.getError();}catch(e){out[name]=e.name;}}
+        probe('empty',()=>gl.uniform4fv(color,[]));probe('emptyNull',()=>gl.uniform4fv(null,[]));
+        probe('short',()=>gl.uniform4fv(color,[1,2,3]));probe('shortNull',()=>gl.uniform4fv(null,[1]));
+        probe('undefinedLocation',()=>gl.uniform4fv(undefined,[1]));
+        probe('bigintScalar',()=>gl.uniform4f(null,1n,2,3,4));probe('bigintVector',()=>gl.uniform4fv(null,[1n,2,3,4]));
+        probe('arrayLike',()=>gl.uniform4fv(color,{0:1,1:2,2:3,3:4,length:4}));probe('primitiveString',()=>gl.uniform4fv(color,'1234'));
+        probe('dataView',()=>gl.uniform4fv(color,new DataView(new ArrayBuffer(16))));probe('nullData',()=>gl.uniform4fv(null,null));
+        probe('forgedLocation',()=>gl.uniform4fv({},[1,2,3,4]));probe('wrongType',()=>gl.uniform2fv(color,[1,2]));
+        probe('emptyMatrix',()=>gl.uniformMatrix2fv(matrix,false,[]));probe('emptyMatrixNull',()=>gl.uniformMatrix2fv(null,false,[]));
+        probe('transpose',()=>gl.uniformMatrix2fv(matrix,true,[1,2,3,4]));probe('transposeNull',()=>gl.uniformMatrix2fv(null,true,[1,2,3,4]));
+        probe('transposeInvalidData',()=>gl.uniformMatrix2fv(null,true,null));probe('shortMatrixNull',()=>gl.uniformMatrix2fv(null,false,[1]));
+        probe('shortMatrix',()=>gl.uniformMatrix2fv(matrix,false,[1,2,3]));probe('bigintMatrix',()=>gl.uniformMatrix2fv(null,false,[1n,2,3,4]));
+        const sentinel={};let preserved=false;try{gl.uniform4f(null,{valueOf(){throw sentinel;}},2,3,4);}catch(e){preserved=e===sentinel;}
+        const missing=[];for(const name of ['uniform1f','uniform2f','uniform3f','uniform4f','uniform1fv','uniform2fv','uniform3fv','uniform4fv','uniformMatrix2fv','uniformMatrix3fv','uniformMatrix4fv']){try{gl[name](null);missing.push(false);}catch(e){missing.push(e instanceof TypeError);}}
+        const other=document.createElement('canvas').getContext('webgl'),op=program(other),foreign=other.getUniformLocation(op,'color');
+        probe('foreign',()=>gl.uniform4fv(foreign,[1,2,3,4]));gl.linkProgram(p);
+        probe('stale',()=>gl.uniform4fv(color,[1,2,3,4]));probe('staleMatrix',()=>gl.uniformMatrix2fv(matrix,false,[1,2,3,4]));
+        return {out,missing,preserved,lost:gl.isContextLost(),error:gl.getError()};
+    })()"#).unwrap(),json!({"out":{
+        "empty":1281,"emptyNull":1281,"short":1281,"shortNull":0,"undefinedLocation":0,
+        "bigintScalar":"TypeError","bigintVector":"TypeError","arrayLike":"TypeError","primitiveString":"TypeError",
+        "dataView":"TypeError","nullData":"TypeError","forgedLocation":"TypeError","wrongType":1282,
+        "emptyMatrix":1281,"emptyMatrixNull":1281,"transpose":1281,"transposeNull":0,"transposeInvalidData":"TypeError",
+        "shortMatrixNull":0,"shortMatrix":1281,"bigintMatrix":"TypeError","foreign":1282,"stale":1282,"staleMatrix":1282
+    },"missing":[true,true,true,true,true,true,true,true,true,true,true],"preserved":true,"lost":false,"error":0}));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_uniform_iterators_are_bounded_and_closed_without_losing_context() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl',{preserveDrawingBuffer:true});
+        const results=[];
+        for(const matrix of [false,true]){
+            let reads=0,closed=false;
+            function* unbounded(){try{while(true){reads++;yield 0;}}finally{closed=true;}}
+            if(matrix)gl.uniformMatrix4fv(null,false,unbounded());else gl.uniform4fv(null,unbounded());
+            results.push([reads,closed,gl.getError()]);
+        }
+        gl.uniform4fv(null,new Float32Array(4097));const typedError=gl.getError();
+        gl.clearColor(0,1,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+        const pixels=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        return [results,typedError,Array.from(pixels),gl.getError(),gl.isContextLost()];
+    })()"#).unwrap(),json!([[[4097,true,1281],[4097,true,1281]],1281,[0,255,0,255],0,false]));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_rectangles_and_readback_convert_once_and_preserve_pack_padding() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl',{preserveDrawingBuffer:true});
+        gl.viewport(-0.9,'0',4294967300,4.9);const viewport=Array.from(gl.getParameter(gl.VIEWPORT));
+        gl.enable(gl.SCISSOR_TEST);gl.scissor(1.9,0,2.9,4.9);gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.scissor(4294967296,0,1.9,4);gl.clearColor(0,1,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+        const scissor=Array.from(gl.getParameter(gl.SCISSOR_BOX));
+        gl.pixelStorei(gl.PACK_ALIGNMENT,8);
+        const storage=new Uint8Array(20).fill(77),pixels=storage.subarray(4,16),order=[];
+        const num=(name,value)=>({valueOf(){order.push(name);return value;}});
+        gl.readPixels(num('x',0.9),num('y',0),num('w',1.9),num('h',2.9),num('format',gl.RGBA),num('type',gl.UNSIGNED_BYTE),pixels);
+        const readError=gl.getError();gl.scissor(0,0,-1,1);const invalid=gl.getError();
+        const kept=Array.from(gl.getParameter(gl.SCISSOR_BOX));
+        const missing=[];for(const name of ['viewport','scissor']){try{gl[name](0,0,1);missing.push(false);}catch(e){missing.push(e instanceof TypeError);}}
+        let bigint=false;try{gl.readPixels(0,0,1n,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels);}catch(e){bigint=e instanceof TypeError;}
+        return {viewport,scissor,storage:Array.from(storage),order,readError,invalid,kept,missing,bigint,error:gl.getError(),lost:gl.isContextLost()};
+    })()"#).unwrap(),json!({"viewport":[0,0,4,4],"scissor":[0,0,1,4],
+        "storage":[77,77,77,77,0,255,0,255,77,77,77,77,0,255,0,255,77,77,77,77],
+        "order":["x","y","w","h","format","type"],"readError":0,"invalid":1281,"kept":[0,0,1,4],
+        "missing":[true,true],"bigint":true,"error":0,"lost":false}));
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_float_and_rectangle_bindings_validate_after_context_loss() {
+    let before = children();
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate("(() => {globalThis.floatGl=document.getElementById('canvas').getContext('webgl');return !!floatGl;})()").unwrap(),json!(true));
+    let helpers: Vec<_> = children().difference(&before).copied().collect();
+    assert_eq!(helpers.len(), 1);
+    kill_helpers_and_wait(&helpers);
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=globalThis.floatGl,lost=gl.isContextLost(),firstError=gl.getError(),out=[];
+        for(const fn of [()=>gl.uniform4f(null),()=>gl.uniform4f(null,1n,2,3,4),()=>gl.uniform4fv(null,null),
+            ()=>gl.uniformMatrix2fv(null,false),()=>gl.uniformMatrix2fv(null,false,[1n]),
+            ()=>gl.viewport(0,0,1),()=>gl.scissor(0,0,1n,1),()=>gl.readPixels(0,0,1n,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4))]){
+            let name=null;try{fn();}catch(e){name=e.name;}out.push([name,gl.getError()]);
+        }
+        gl.uniform4fv(null,[]);gl.uniformMatrix2fv(null,true,[1]);gl.viewport(0,0,-1,-1);
+        return [lost,firstError,out,gl.getError()];
+    })()"#).unwrap(),json!([true,0x9242,[["TypeError",0],["TypeError",0],["TypeError",0],["TypeError",0],["TypeError",0],["TypeError",0],["TypeError",0],["TypeError",0]],0]));
+    drop(runtime);
+    assert_eq!(children(), before);
+}
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_uniform_budgets_and_payloads_ignore_poisoned_array_prototypes() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl',{preserveDrawingBuffer:true});
+        const p=gl.createProgram();for(const [type,source] of [
+            [gl.VERTEX_SHADER,'uniform mat4 transform; void main(){gl_Position=transform*vec4(0.,0.,0.,1.);gl_PointSize=4.;}'],
+            [gl.FRAGMENT_SHADER,'precision mediump float; uniform vec4 color; uniform ivec4 flags; void main(){gl_FragColor=all(equal(flags,ivec4(1,2,3,4)))?color:vec4(1.,0.,0.,1.);}']
+        ]){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);gl.attachShader(p,s);}gl.linkProgram(p);gl.useProgram(p);
+        const color=gl.getUniformLocation(p,'color'),flags=gl.getUniformLocation(p,'flags'),transform=gl.getUniformLocation(p,'transform');
+        const floats=new Float32Array([0,1,0,1]),ints=new Int32Array([1,2,3,4]);
+        const matrix=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+        const push=Array.prototype.push,floatLength=Object.getOwnPropertyDescriptor(Float32Array.prototype,'length'),intLength=Object.getOwnPropertyDescriptor(Int32Array.prototype,'length');
+        let reads=0,closed=false,capError,uploadError;
+        function* longSequence(){try{for(let i=0;i<4100;i++){reads++;yield 0;}}finally{closed=true;}}
+        try{
+            Array.prototype.push=function(){return 0;};
+            Object.defineProperty(Float32Array.prototype,'length',{configurable:true,get(){throw Error('float length getter');}});
+            Object.defineProperty(Int32Array.prototype,'length',{configurable:true,get(){throw Error('integer length getter');}});
+            gl.uniform4fv(null,longSequence());capError=gl.getError();
+            gl.uniform4fv(color,[0,1,0,1]);gl.uniform4iv(flags,[1,2,3,4]);
+            gl.uniform4fv(color,floats);gl.uniform4iv(flags,ints);gl.uniformMatrix4fv(transform,false,matrix);
+            uploadError=gl.getError();
+        }finally{
+            Array.prototype.push=push;
+            if(floatLength)Object.defineProperty(Float32Array.prototype,'length',floatLength);else delete Float32Array.prototype.length;
+            if(intLength)Object.defineProperty(Int32Array.prototype,'length',intLength);else delete Int32Array.prototype.length;
+        }
+        const arrayIterator=Array.prototype[Symbol.iterator];
+        try{
+            Array.prototype[Symbol.iterator]=function(){throw Error('scalar upload consulted Array iterator');};
+            gl.uniform4f(color,0,1,0,1);gl.uniform4i(flags,1,2,3,4);
+        }finally{Array.prototype[Symbol.iterator]=arrayIterator;}
+        gl.drawArrays(gl.POINTS,0,1);const pixel=new Uint8Array(4);gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+        return [reads,closed,capError,uploadError,Array.from(pixel),gl.getError(),gl.isContextLost()];
+    })()"#).unwrap(),json!([4097,true,1281,0,[0,255,0,255],0,false]));
+}

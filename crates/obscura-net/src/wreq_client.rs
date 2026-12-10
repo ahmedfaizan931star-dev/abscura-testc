@@ -18,7 +18,8 @@ use url::Url;
 use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
-    same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
+    same_site_context, serialized_request_origin, strip_cross_origin_headers, strip_request_body_headers,
+    validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
     BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
@@ -398,7 +399,7 @@ impl StealthHttpClient {
 
     async fn fetch_request(
         &self, url: &Url, request: ResourceRequest, callbacks: Option<&CallbackRegistry>,
-        method: &str, mut body: Option<Vec<u8>>, mut request_headers: Option<HashMap<String, String>>,
+        method: &str, mut body: Option<Vec<u8>>, request_headers: Option<HashMap<String, String>>,
     ) -> Result<Response, ObscuraNetError> {
         let mut method = wreq::Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
@@ -423,6 +424,12 @@ impl StealthHttpClient {
         }
 
         let mut redirects = Vec::new();
+        // Defaults are request-local so a redirect cannot restore stripped
+        // credentials or body headers from the shared client configuration.
+        let mut request_headers = match request_headers {
+            Some(headers) => headers,
+            None => self.extra_headers.read().await.clone(),
+        };
         let mut redirect_tainted = false;
         let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
         let mut request_callback_fired = false;
@@ -465,9 +472,7 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
-            let extra_headers = self.extra_headers.read().await;
-            let supplied = request_headers.as_ref();
-            let effective_headers = supplied.unwrap_or(&extra_headers);
+            let effective_headers = &request_headers;
             let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
             if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
                 let computed_hints = header_ua.map(chrome_client_hints);
@@ -504,7 +509,6 @@ impl StealthHttpClient {
                 }
                 req = req.body(bytes.clone());
             }
-            drop(extra_headers);
             if !request_callback_fired {
                 if let Some(callbacks) = callbacks {
                     callbacks.fire_request(&request_info).await;
@@ -561,19 +565,14 @@ impl StealthHttpClient {
                     redirect_tainted |=
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-                        }
+                        strip_cross_origin_headers(&mut request_headers);
                     }
                     redirects.push(current_url.clone());
                     current_url = next_url;
                     if (status.as_u16() == 303 && method != wreq::Method::GET && method != wreq::Method::HEAD)
                         || (matches!(status.as_u16(), 301 | 302) && method == wreq::Method::POST) {
                         method = wreq::Method::GET; body = None;
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
-                                "content-type" | "content-encoding" | "content-language" | "content-location" | "content-length"));
-                        }
+                        strip_request_body_headers(&mut request_headers);
                     }
                     continue;
                 }

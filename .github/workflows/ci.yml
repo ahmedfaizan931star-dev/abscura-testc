@@ -253,6 +253,71 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  webgl:
+    name: PR / WebGL 1
+    needs: policy
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (needs.policy.result == 'success' && needs.policy.outputs.runtime == 'true'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout merge result
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install compiler and graphics sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake libclang-dev libssl-dev llvm-dev pkg-config bubblewrap
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        with:
+          tool: nextest
+          fallback: none
+
+      - name: Install and verify pinned graphics runtime
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/obscura-webgl-browsers
+        run: |
+          set -euo pipefail
+          npx --yes playwright@1.59.1 install --only-shell chromium
+          runtime="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1217/chrome-headless-shell-linux64"
+          (cd "$runtime" && sha256sum -c "$GITHUB_WORKSPACE/scripts/ci/webgl-runtime-x86_64.sha256")
+          printf 'OBSCURA_WEBGL_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+          printf 'OBSCURA_WEBGL_HELPER=%s/target/release/obscura-webgl-helper\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          printf 'OBSCURA_WEBGL_ENABLE=1\n' >> "$GITHUB_ENV"
+
+      - name: Build native WebGL and sandbox helper
+        run: |
+          cargo build --locked --release -p obscura-cli --bins --features render,native-webgl
+          cargo build --locked --release -p obscura-webgl --bin obscura-webgl-helper
+
+      - name: Require a working sandboxed WebGL context
+        run: |
+          set -euo pipefail
+          result=$(target/release/obscura fetch 'data:text/html,<canvas></canvas>' \
+            --eval 'document.querySelector("canvas").getContext("webgl") !== null')
+          [[ "$(printf '%s\n' "$result" | tail -n 1)" == "true" ]]
+
+      - name: Test protocol bounds and sandbox isolation
+        run: cargo nextest run --locked --release -p obscura-webgl --no-fail-fast
+
+      - name: Test native shader, buffer, texture, and pixel behavior
+        run: |
+          cargo nextest run --locked --release -p obscura-webgl --test helper \
+            --run-ignored only --test-threads 2 --no-fail-fast
+          cargo nextest run --locked --release -p obscura-js --features native-webgl \
+            --test webgl --test webgl_realms \
+            --run-ignored only --test-threads 2 --no-fail-fast
+
   performance:
     name: PR / Performance
     if: needs.policy.outputs.runtime == 'true'

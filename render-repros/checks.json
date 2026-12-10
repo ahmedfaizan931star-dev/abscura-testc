@@ -1,4 +1,17 @@
 {
+  "replaced-content-boxes": [
+    {"name": "image content preserves border and padding", "color": "#d03020", "x": 35, "y": 35, "width": 80, "height": 40},
+    {"name": "video poster uses the content box", "color": "#1971c2", "x": 175, "y": 35, "width": 80, "height": 40},
+    {"name": "canvas uses the same content box", "color": "#087f5b", "x": 315, "y": 35, "width": 80, "height": 40},
+    {"name": "contain letterboxes inside the content box", "color": "#e8590c", "x": 35, "y": 175, "width": 80, "height": 40},
+    {"name": "object position clips at right and bottom edges", "color": "#c2255c", "x": 210, "y": 170, "width": 10, "height": 10},
+    {"name": "image border survives", "color": "#202020", "pixel": [22, 50]},
+    {"name": "image padding survives", "color": "#c0c0c0", "pixel": [28, 50]},
+    {"name": "shifted image does not bleed right", "color": "#ffffff", "pixel": [220, 175]},
+    {"name": "shifted image does not bleed below", "color": "#ffffff", "pixel": [215, 180]},
+    {"name": "ancestor clip does not invent a rounded corner", "color": "#7048e8", "pixel": [300, 140]},
+    {"name": "original rounded corner remains clipped", "color": "#ffffff", "pixel": [329, 140]}
+  ],
   "stretched-flex-item-percentage-height": [
     {"name": "definite row height", "color": "#1971c2", "x": 0, "y": 20, "width": 100, "height": 80},
     {"name": "min-height row", "color": "#087f5b", "x": 0, "y": 140, "width": 100, "height": 80},

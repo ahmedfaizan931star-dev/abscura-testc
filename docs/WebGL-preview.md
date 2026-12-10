@@ -56,3 +56,9 @@ WebGL 1 conformance or a guarantee about site detection outcomes.
 The archive bundles ANGLE/SwiftShader libraries from Playwright 1.59.1's
 Chromium headless shell 147.0.7727.15. Release packaging verifies their
 SHA-256 hashes; `LICENSE.headless_shell` contains the license notices.
+
+## Regression testing
+
+See [WebGL-validation.md](WebGL-validation.md) for native shader and pixel tests,
+binding and resource-limit checks, and deterministic paired rendering fixtures.
+The dedicated `PR / WebGL 1` CI job runs the opt-in native integration tests.

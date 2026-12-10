@@ -449,6 +449,21 @@ pub(crate) fn redirect_taints_origin(
             .is_none_or(|initiator| initiator.origin() != current.origin())
 }
 
+/// Caller-supplied credentials belong to the original origin. Once removed,
+/// keep them removed for the rest of the chain, including a return redirect.
+/// The cookie jar is evaluated independently for each destination below.
+pub(crate) fn strip_cross_origin_headers(headers: &mut HashMap<String, String>) {
+    headers.retain(|name, _| ![
+        "authorization", "proxy-authorization", "cookie", "cookie2", "host",
+    ].iter().any(|sensitive| name.eq_ignore_ascii_case(sensitive)));
+}
+
+pub(crate) fn strip_request_body_headers(headers: &mut HashMap<String, String>) {
+    headers.retain(|name, _| ![
+        "content-type", "content-encoding", "content-language", "content-location", "content-length",
+    ].iter().any(|body_header| name.eq_ignore_ascii_case(body_header)));
+}
+
 pub(crate) fn validate_request_mode(
     request: &ResourceRequest,
     target: &Url,
@@ -1631,7 +1646,7 @@ impl ObscuraHttpClient {
     async fn fetch_request_uncached(
         &self, initial_method: Method, url: &Url, initial_body: Option<Vec<u8>>,
         callbacks: Option<&CallbackRegistry>, request: ResourceRequest,
-        mut request_headers: Option<HashMap<String, String>>,
+        request_headers: Option<HashMap<String, String>>,
     ) -> Result<Response, ObscuraNetError> {
         validate_url(url, self.allow_private_network)?;
         validate_request_mode(&request, url)?;
@@ -1643,6 +1658,12 @@ impl ObscuraHttpClient {
 
         let mut method = initial_method;
         let mut body = initial_body;
+        // Snapshot defaults once: rereading them at each hop would restore
+        // credentials or entity headers removed by redirect processing.
+        let mut request_headers = match request_headers {
+            Some(headers) => headers,
+            None => self.extra_headers.read().await.clone(),
+        };
         if self.block_trackers {
             if let Some(host) = url.host_str() {
                 if crate::blocklist::is_blocked(host) {
@@ -1675,7 +1696,7 @@ impl ObscuraHttpClient {
             let request_info = RequestInfo {
                 url: current_url.clone(),
                 method: method.to_string(),
-                headers: match request_headers.as_ref() { Some(headers) => headers.clone(), None => self.extra_headers.read().await.clone() },
+                headers: request_headers.clone(),
                 resource_type: request.resource_type.clone(),
             };
 
@@ -1689,8 +1710,7 @@ impl ObscuraHttpClient {
                         return Ok(response);
                     }
                     InterceptAction::ModifyHeaders(headers) => {
-                        let mut extra = self.extra_headers.write().await;
-                        extra.extend(headers);
+                        request_headers.extend(headers);
                     }
                 }
             }
@@ -1800,9 +1820,7 @@ impl ObscuraHttpClient {
                 }
             }
 
-            let extra_headers = self.extra_headers.read().await;
-            let supplied = request_headers.as_ref();
-            for (k, v) in supplied.unwrap_or(&extra_headers).iter() {
+            for (k, v) in &request_headers {
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -1820,7 +1838,6 @@ impl ObscuraHttpClient {
                 headers.remove(reqwest::header::ORIGIN);
             }
 
-            drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
             let mut req_builder = self.get_client().await?.request(method.clone(), current_url.as_str())
                 .headers(headers);
@@ -1880,9 +1897,7 @@ impl ObscuraHttpClient {
                     redirect_tainted |=
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-                        }
+                        strip_cross_origin_headers(&mut request_headers);
                     }
                     redirects.push(current_url.clone());
                     current_url = next_url;
@@ -1891,10 +1906,7 @@ impl ObscuraHttpClient {
                     {
                         method = Method::GET;
                         body = None;
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
-                                "content-type" | "content-encoding" | "content-language" | "content-location" | "content-length"));
-                        }
+                        strip_request_body_headers(&mut request_headers);
                     }
                     continue;
                 }
@@ -2593,9 +2605,15 @@ mod ssrf_tests {
     async fn http_fixture(
         responses: Vec<String>,
     ) -> (Url, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        http_fixture_on_listener(listener, responses).await
+    }
+
+    async fn http_fixture_on_listener(
+        listener: tokio::net::TcpListener, responses: Vec<String>,
+    ) -> (Url, tokio::sync::mpsc::UnboundedReceiver<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -2641,6 +2659,187 @@ mod ssrf_tests {
     fn redirect_to_self() -> String {
         "HTTP/1.1 302 Found\r\nLocation: /resource\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_string()
+    }
+
+    fn redirect_response(status: u16, target: &str) -> String {
+        format!("HTTP/1.1 {status} Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    async fn redirect_headers_probe(
+        stealth: bool, target: &Url, method: &str, body: Option<Vec<u8>>,
+        headers: HashMap<String, String>, defaults: bool, jar: Arc<CookieJar>,
+    ) {
+        let supplied = if defaults { None } else { Some(headers.clone()) };
+        let result;
+        #[cfg(feature = "stealth")]
+        if stealth {
+            let client = crate::StealthHttpClient::with_proxy(jar, None, true);
+            if defaults { client.set_extra_headers(headers.clone()).await; }
+            result = tokio::time::timeout(Duration::from_secs(5),
+                client.fetch_navigation_request(target, method, body, supplied, None)).await;
+            if defaults { assert_eq!(*client.extra_headers.read().await, headers); }
+        } else {
+            let client = ObscuraHttpClient::with_full_options(jar, None, true);
+            if defaults { client.set_extra_headers(headers.clone()).await; }
+            result = tokio::time::timeout(Duration::from_secs(5),
+                client.fetch_navigation_request(target, method, body, supplied, None)).await;
+            if defaults { assert_eq!(*client.extra_headers.read().await, headers); }
+        }
+        #[cfg(not(feature = "stealth"))]
+        {
+            assert!(!stealth);
+            let client = ObscuraHttpClient::with_full_options(jar, None, true);
+            if defaults { client.set_extra_headers(headers.clone()).await; }
+            result = tokio::time::timeout(Duration::from_secs(5),
+                client.fetch_navigation_request(target, method, body, supplied, None)).await;
+            if defaults { assert_eq!(*client.extra_headers.read().await, headers); }
+        }
+        assert_eq!(result.expect("redirect request timed out").unwrap().body, b"arrived");
+    }
+
+    fn redirect_fixture_headers() -> HashMap<String, String> {
+        [
+            ("aUtHoRiZaTiOn", "Bearer caller-secret"),
+            ("pRoXy-AuThOrIzAtIoN", "Basic proxy-secret"),
+            ("cOoKiE", "explicit=caller-secret"),
+            ("CoOkIe2", "$Version=1; explicit=caller-secret"),
+            ("HoSt", "caller.example"),
+            ("X-Trace", "keep-me"),
+        ].into_iter().map(|(name, value)| (name.into(), value.into())).collect()
+    }
+
+    async fn assert_navigation_redirect_strips_cross_origin_credentials(stealth: bool) {
+        for defaults in [false, true] {
+            // A -> B -> A: port changes count as origin changes, and returning
+            // to A must not resurrect explicit credentials from client defaults.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source = Url::parse(&format!("http://{}/resource", listener.local_addr().unwrap())).unwrap();
+            let (other, mut other_received) = http_fixture(vec![redirect_response(307, source.as_str())]).await;
+            let (_, mut source_received) = http_fixture_on_listener(listener, vec![
+                redirect_response(307, other.as_str()), ok_response("", "arrived"),
+            ]).await;
+            let jar = Arc::new(CookieJar::new());
+            jar.set_cookie("jar=destination-cookie; Path=/", &source);
+            redirect_headers_probe(stealth, &source, "GET", None,
+                redirect_fixture_headers(), defaults, jar).await;
+            let first = source_received.recv().await.unwrap().to_ascii_lowercase();
+            assert!(first.contains("authorization: bearer caller-secret\r\n"));
+            assert!(first.contains("cookie: explicit=caller-secret\r\n"));
+            assert!(first.contains("host: caller.example\r\n"));
+            for (destination, wire) in [
+                (&other, other_received.recv().await.unwrap()),
+                (&source, source_received.recv().await.unwrap()),
+            ] {
+                let wire = wire.to_ascii_lowercase();
+                assert!(!wire.contains("caller-secret") && !wire.contains("proxy-secret"), "{wire}");
+                assert!(!wire.contains("\r\ncookie2:") && !wire.contains("\r\nproxy-authorization:"), "{wire}");
+                assert!(wire.contains("cookie: jar=destination-cookie\r\n"), "{wire}");
+                assert!(wire.contains("x-trace: keep-me\r\n"), "{wire}");
+                assert!(wire.contains(&format!("host: {}:{}\r\n",
+                    destination.host_str().unwrap(), destination.port().unwrap())), "{wire}");
+            }
+        }
+    }
+
+    async fn assert_navigation_redirect_preserves_same_origin_credentials(stealth: bool) {
+        for defaults in [false, true] {
+            let (target, mut received) = http_fixture(vec![redirect_to_self(), ok_response("", "arrived")]).await;
+            redirect_headers_probe(stealth, &target, "GET", None,
+                redirect_fixture_headers(), defaults, Arc::new(CookieJar::new())).await;
+            for _ in 0..2 {
+                let wire = received.recv().await.unwrap().to_ascii_lowercase();
+                for (name, value) in redirect_fixture_headers() {
+                    assert!(wire.contains(&format!("{}: {}\r\n", name.to_ascii_lowercase(), value.to_ascii_lowercase())), "{wire}");
+                }
+            }
+        }
+    }
+
+    async fn assert_navigation_redirect_updates_body_headers(stealth: bool) {
+        for defaults in [false, true] {
+            for (status, method, preserves_body) in [(302, "POST", false), (303, "PUT", false), (307, "POST", true), (308, "POST", true)] {
+                let (target, mut received) = http_fixture(vec![redirect_response(status, "/resource"), ok_response("", "arrived")]).await;
+                let headers: HashMap<String, String> = [
+                    ("Content-Type", "text/plain"), ("Content-Encoding", "identity"),
+                    ("Content-Language", "en"), ("Content-Location", "/body"), ("Content-Length", "3"),
+                ].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+                redirect_headers_probe(stealth, &target, method, Some(b"x=1".to_vec()),
+                    headers.clone(), defaults, Arc::new(CookieJar::new())).await;
+                let first = received.recv().await.unwrap();
+                assert!(first.ends_with("\r\n\r\nx=1"));
+                let redirected = received.recv().await.unwrap().to_ascii_lowercase();
+                assert!(redirected.starts_with(if preserves_body { "post " } else { "get " }), "{redirected}");
+                assert!(redirected.ends_with(if preserves_body { "\r\n\r\nx=1" } else { "\r\n\r\n" }), "{redirected}");
+                for name in headers.keys() {
+                    assert_eq!(redirected.contains(&format!("\r\n{}:", name.to_ascii_lowercase())), preserves_body, "{redirected}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn navigation_redirect_strips_cross_origin_credentials() {
+        assert_navigation_redirect_strips_cross_origin_credentials(false).await;
+    }
+
+    #[tokio::test]
+    async fn navigation_redirect_preserves_same_origin_credentials() {
+        assert_navigation_redirect_preserves_same_origin_credentials(false).await;
+    }
+
+    #[tokio::test]
+    async fn navigation_redirect_updates_body_headers() {
+        assert_navigation_redirect_updates_body_headers(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn navigation_redirect_strips_cross_origin_credentials_in_stealth() {
+        assert_navigation_redirect_strips_cross_origin_credentials(true).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn navigation_redirect_preserves_same_origin_credentials_in_stealth() {
+        assert_navigation_redirect_preserves_same_origin_credentials(true).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn navigation_redirect_updates_body_headers_in_stealth() {
+        assert_navigation_redirect_updates_body_headers(true).await;
+    }
+
+    #[tokio::test]
+    async fn navigation_interceptor_headers_are_request_local() {
+        struct FirstRequestHeaders;
+        #[async_trait::async_trait]
+        impl RequestInterceptor for FirstRequestHeaders {
+            async fn intercept(&self, request: &RequestInfo) -> InterceptAction {
+                if request.url.path() == "/first" {
+                    InterceptAction::ModifyHeaders(HashMap::from([
+                        ("X-Intercepted".into(), "this-request".into()),
+                    ]))
+                } else {
+                    InterceptAction::Continue
+                }
+            }
+        }
+        for supplied in [None, Some(HashMap::from([("X-Local".into(), "override".into())]))] {
+            let (target, mut received) = http_fixture(vec![ok_response("", "first"), ok_response("", "second")]).await;
+            let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+            let defaults = HashMap::from([("X-Default".into(), "keep".into())]);
+            client.set_extra_headers(defaults.clone()).await;
+            *client.interceptor.write().await = Some(Box::new(FirstRequestHeaders));
+            client.fetch_navigation_request(&target.join("/first").unwrap(), "GET", None, supplied, None).await.unwrap();
+            client.fetch(&target.join("/second").unwrap()).await.unwrap();
+            let first = received.recv().await.unwrap().to_ascii_lowercase();
+            let second = received.recv().await.unwrap().to_ascii_lowercase();
+            assert!(first.contains("x-intercepted: this-request\r\n"), "{first}");
+            assert!(!second.contains("x-intercepted:"), "{second}");
+            assert!(second.contains("x-default: keep\r\n"), "{second}");
+            assert_eq!(*client.extra_headers.read().await, defaults);
+        }
     }
 
     async fn assert_image_negotiates_supported_format(stealth: bool) {
