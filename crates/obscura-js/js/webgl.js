@@ -1020,7 +1020,10 @@ const __obscuraCreateWebGL = (() => {
       invoke(s, command(50, [rgb, alpha]));
     }
     pixelStorei(pname, value) {
-      const s = context(this); if (!alive(s)) return;
+      const s = context(this);
+      if (arguments.length < 2) throw new TypeError('Missing pixel storage arguments');
+      pname >>>= 0; value |= 0;
+      if (!alive(s)) return;
       if (pname === 0x9240) s.unpackFlip = !!value;
       else if (pname === 0x9241) s.unpackPremultiply = !!value;
       else if (pname === 0x9243 && [0, 0x9244].includes(value)) s.unpackColorSpace = value;
@@ -1029,8 +1032,11 @@ const __obscuraCreateWebGL = (() => {
     }
     createTexture() { return create(this, 'Texture', 24); }
     activeTexture(value) {
-      const s = context(this); if (!alive(s)) return;
-      if (!Number.isInteger(value) || value < 0x84c0 || value >= 0x84c0 + s.maxTextureUnits) { error(s, INVALID_ENUM); return; }
+      const s = context(this);
+      if (arguments.length < 1) throw new TypeError('Missing texture unit');
+      value >>>= 0;
+      if (!alive(s)) return;
+      if (value < 0x84c0 || value >= 0x84c0 + s.maxTextureUnits) { error(s, INVALID_ENUM); return; }
       s.activeTexture = value - 0x84c0;
     }
     bindTexture(target, texture) {

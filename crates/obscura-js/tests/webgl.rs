@@ -1216,3 +1216,28 @@ fn webgl_dimensions_follow_reflected_canvas_fallbacks() {
         return {created:true,before,after:[c.width,gl.drawingBufferWidth,gl.isContextLost(),gl.getError()]};
     })()"#).unwrap(),json!({"created":true,"before":[300,"4294967295",300,1],"after":[300,300,false,0]}));
 }
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_pixel_storage_and_active_texture_convert_webidl_arguments() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const gl=document.getElementById('canvas').getContext('webgl'), rows=[];
+        gl.pixelStorei(String(gl.PACK_ALIGNMENT), '8');
+        rows.push(gl.getParameter(gl.PACK_ALIGNMENT),gl.getError());
+        gl.pixelStorei(gl.PACK_ALIGNMENT, 3);
+        rows.push(gl.getParameter(gl.PACK_ALIGNMENT),gl.getError());
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, '0');
+        rows.push(gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),gl.getError());
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, -1);
+        rows.push(gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),gl.getError());
+        gl.activeTexture({valueOf(){return gl.TEXTURE1;}});
+        rows.push(gl.getParameter(gl.ACTIVE_TEXTURE)===gl.TEXTURE1,gl.getError());
+        gl.activeTexture(-1);
+        rows.push(gl.getParameter(gl.ACTIVE_TEXTURE)===gl.TEXTURE1,gl.getError());
+        for (const fn of [()=>gl.pixelStorei(gl.PACK_ALIGNMENT),()=>gl.activeTexture()]) {
+            try {fn();rows.push('none');} catch(e) {rows.push(e.name);}
+        }
+        return rows;
+    })()"#).unwrap(),json!([8,0,8,1281,false,0,true,0,true,0,true,1280,"TypeError","TypeError"]));
+}
