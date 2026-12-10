@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replaced content boxes and clipping</title>
+<style>
+html, body { margin: 0; background: white; }
+.frame { position: absolute; display: block; width: 80px; height: 40px;
+  padding: 10px; border: 5px solid #202020; background: #c0c0c0; }
+#image { left: 20px; top: 20px; }
+#poster { left: 160px; top: 20px; }
+#canvas { left: 300px; top: 20px; }
+#contain { left: 20px; top: 140px; height: 80px; object-fit: contain; }
+#shifted { position: absolute; left: 180px; top: 140px; display: block;
+  width: 40px; height: 40px; background: #c0c0c0; object-fit: none; object-position: 30px 30px; }
+#clip { position: absolute; left: 300px; top: 140px; width: 30px; height: 40px; overflow: hidden; }
+#clip img { position: absolute; left: -30px; top: 0; display: block; width: 60px; height: 40px; border-radius: 12px; }
+</style>
+<img id="image" class="frame" alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'%3E%3Crect%20width='40'%20height='20'%20fill='%23d03020'/%3E%3C/svg%3E">
+<video id="poster" class="frame" poster="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'%3E%3Crect%20width='40'%20height='20'%20fill='%231971c2'/%3E%3C/svg%3E"></video>
+<canvas id="canvas" class="frame" width="40" height="20"></canvas>
+<img id="contain" class="frame" alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'%3E%3Crect%20width='40'%20height='20'%20fill='%23e8590c'/%3E%3C/svg%3E">
+<img id="shifted" alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'%3E%3Crect%20width='40'%20height='20'%20fill='%23c2255c'/%3E%3C/svg%3E">
+<div id="clip"><img alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'%3E%3Crect%20width='40'%20height='20'%20fill='%237048e8'/%3E%3C/svg%3E"></div>
+<script>
+const context = document.getElementById('canvas').getContext('2d');
+context.fillStyle = '#087f5b';
+context.fillRect(0, 0, 40, 20);
+</script>

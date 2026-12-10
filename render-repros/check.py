@@ -206,22 +206,42 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: check.py OUTDIR")
     out = Path(sys.argv[1])
+    if not out.is_dir():
+        raise SystemExit(f"capture directory does not exist: {out}")
     checks = json.loads((Path(__file__).with_name("checks.json")).read_text())
     failures = []
     report = {"fixtures": {}}
 
-    for ours_path in sorted(out.glob("*.obscura.png")):
+    candidates = sorted(out.glob("*.obscura.png"))
+    if not candidates:
+        failures.append("no Obscura screenshots found")
+
+    for ours_path in candidates:
         name = ours_path.name.removesuffix(".obscura.png")
         chromium_path = out / f"{name}.chrome.png"
         if not chromium_path.is_file():
             failures.append(f"{name}: missing Chromium screenshot")
             continue
-        ours = np.asarray(Image.open(ours_path).convert("RGB"))
-        chromium = np.asarray(Image.open(chromium_path).convert("RGB"))
+        images = {}
+        for engine, path in (("obscura", ours_path), ("chromium", chromium_path)):
+            try:
+                with Image.open(path) as image:
+                    images[engine] = np.asarray(image.convert("RGB"))
+            except (OSError, ValueError) as error:
+                failures.append(f"{name}: unreadable {engine} screenshot: {error}")
+        if len(images) != 2:
+            continue
+        ours, chromium = images["obscura"], images["chromium"]
         fixture = {
             "metrics": pair_metrics(ours, chromium),
             "behavior": {"obscura": [], "chromium": []},
         }
+        if ours.shape != chromium.shape:
+            report["fixtures"][name] = fixture
+            failures.append(f"{name}: screenshot size mismatch: "
+                            f"obscura {ours.shape[1]}x{ours.shape[0]}, "
+                            f"chromium {chromium.shape[1]}x{chromium.shape[0]}")
+            continue
         for engine, array in (("obscura", ours), ("chromium", chromium)):
             if name == "word-spacing":
                 for check in word_spacing_checks(array):
@@ -229,6 +249,20 @@ def main():
                     if not check["passed"]:
                         failures.append(f"{name} {engine}: {check}")
             for check in checks.get(name, []):
+                if "pixel" in check:
+                    x, y = check["pixel"]
+                    actual = (array[y, x].tolist()
+                              if 0 <= y < array.shape[0] and 0 <= x < array.shape[1]
+                              else None)
+                    expected = list(rgb(check["color"]))
+                    passed = actual == expected
+                    fixture["behavior"][engine].append({
+                        "name": check["name"], "passed": passed,
+                        "pixel": [x, y], "expected": expected, "actual": actual,
+                    })
+                    if not passed:
+                        failures.append(f"{name} {engine}: {check['name']} expected {expected}, found {actual}")
+                    continue
                 expected_count = check.get("count", 1)
                 matches = []
                 for component in components(array, rgb(check["color"])):

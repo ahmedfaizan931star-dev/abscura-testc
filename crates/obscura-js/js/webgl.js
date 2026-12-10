@@ -15,6 +15,7 @@ const __obscuraCreateWebGL = (() => {
   const OwnerInt32Array = Int32Array;
   const OwnerUint32Array = Uint32Array;
   const createObject = Object.create;
+  const setPrototype = Object.setPrototypeOf;
   const scheduleMicrotask = queueMicrotask;
   const isArrayBufferView = ArrayBuffer.isView;
   const token = {};
@@ -24,6 +25,7 @@ const __obscuraCreateWebGL = (() => {
   const BufferView = DataView;
   const typedArrayPrototype = Object.getPrototypeOf(BufferBytes.prototype);
   const typedArrayKind = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get);
+  const typedArrayLength = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length').get);
   const byteLength = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength').get);
   const byteOffset = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteOffset').get);
   const byteBuffer = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer').get);
@@ -375,9 +377,10 @@ const __obscuraCreateWebGL = (() => {
   }
   function bytes(size) { return new BufferBytes(size); }
   function command(op, words = [], floats = false) {
-    const data = bytes(1 + 4 * words.length), view = new BufferView(byteBuffer(data));
+    const count = isArrayBufferView(words) ? typedArrayLength(words) : words.length;
+    const data = bytes(1 + 4 * count), view = new BufferView(byteBuffer(data));
     data[0] = op;
-    for (let i = 0; i < words.length; i++) {
+    for (let i = 0; i < count; i++) {
       if (floats) writeFloat32(view, 1 + 4 * i, words[i], true);
       else writeUint32(view, 1 + 4 * i, words[i], true);
     }
@@ -397,7 +400,9 @@ const __obscuraCreateWebGL = (() => {
   }
   function named(op, id, name, tail = []) {
     const text = encoder.encode(String(name));
-    return append([command(op, [id, text.length]), text, ...tail]);
+    const parts = [command(op, [id, text.length]), text];
+    for (let i = 0; i < tail.length; i++) parts[i + 2] = tail[i];
+    return append(parts);
   }
   function send(s, commands) {
     if (!alive(s)) return null;
@@ -601,48 +606,81 @@ const __obscuraCreateWebGL = (() => {
     if (data.program !== s.program || data.generation !== program.generation) { error(s, INVALID_OPERATION); return undefined; }
     return data;
   }
-  function uniformFloats(gl, location, components, data) {
+  function uniformComponentCount(values) {
+    return isArrayBufferView(values) ? typedArrayLength(values) : values.length;
+  }
+  function uniformFloatValues(s, data) {
+    // Float32List uses the intrinsic typed-array data, not an overridden iterator.
+    // Other iterables are converted incrementally so the IPC budget also bounds
+    // temporary allocations (Array.from would exhaust an unbounded iterator).
+    if (isArrayBufferView(data) && typedArrayKind(data) === 'Float32Array') {
+      const source = bufferSourceBytes(data);
+      const count = byteLength(source) / 4;
+      if (count > 4096) { error(s, INVALID_VALUE); return null; }
+      return new OwnerFloat32Array(byteBuffer(source), byteOffset(source), count);
+    }
+    if (data === null || (typeof data !== 'object' && typeof data !== 'function')) throw new TypeError('Expected a float sequence');
+    const values = setPrototype([], null);
+    for (const value of data) {
+      if (values.length === 4096) { error(s, INVALID_VALUE); return null; }
+      values[values.length] = +value;
+    }
+    return values;
+  }
+  function uniformFloats(gl, location, components, data, argumentCount, sequence) {
     const s = context(gl);
-    if (!alive(s)) return;
-    const target = uniform(s, location);
+    if (argumentCount < (sequence ? 2 : components + 1)) throw new TypeError('Missing uniform arguments');
+    if (location != null && objectData(location)?.kind !== 'UniformLocation') throw new TypeError('Expected WebGLUniformLocation');
+    const values = sequence ? uniformFloatValues(s, data) : setPrototype(data, null);
+    if (!sequence) for (let i = 0; i < components; i++) values[i] = +values[i];
+    if (!values || !alive(s)) return;
+    const count = uniformComponentCount(values);
+    if (!count) { error(s, INVALID_VALUE); return; }
+    const target = uniform(s, location ?? null);
     if (!target) return;
-    const values = Array.from(data, Number);
-    if (!values.length) return;
-    if (values.length % components || values.length > 4096) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(68, objectData(target.program).id, target.name, [words([components, values.length]), words(values, true)]));
+    if (count % components) { error(s, INVALID_VALUE); return; }
+    invoke(s, named(68, objectData(target.program).id, target.name, [words([components, count]), words(values, true)]));
   }
   function uniformIntegers(gl, location, components, data, argumentCount, sequence) {
     const s = context(gl);
     if (argumentCount < (sequence ? 2 : components + 1)) throw new TypeError('Missing uniform arguments');
     if (location != null && objectData(location)?.kind !== 'UniformLocation') throw new TypeError('Expected WebGLUniformLocation');
     let values;
-    if (sequence && data instanceof Int32Array) {
-      values = data;
+    if (!sequence) {
+      values = setPrototype(data, null);
+      for (let i = 0; i < components; i++) values[i] |= 0;
+    } else if (isArrayBufferView(data) && typedArrayKind(data) === 'Int32Array') {
+      const source = bufferSourceBytes(data);
+      values = new OwnerInt32Array(byteBuffer(source), byteOffset(source), byteLength(source) / 4);
     } else {
       if (data === null || (typeof data !== 'object' && typeof data !== 'function')) throw new TypeError('Expected an integer sequence');
-      values = [];
+      values = setPrototype([], null);
       for (const value of data) {
         if (values.length === 4096) { error(s, INVALID_VALUE); return; }
-        values.push(value | 0);
+        values[values.length] = value | 0;
       }
     }
     if (!alive(s)) return;
-    if (!values.length || values.length > 4096) { error(s, INVALID_VALUE); return; }
+    const count = uniformComponentCount(values);
+    if (!count || count > 4096) { error(s, INVALID_VALUE); return; }
     const target = uniform(s, location ?? null);
     if (!target) return;
-    if (values.length % components) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(77, objectData(target.program).id, target.name, [words([components, values.length]), words(values)]));
+    if (count % components) { error(s, INVALID_VALUE); return; }
+    invoke(s, named(77, objectData(target.program).id, target.name, [words([components, count]), words(values)]));
   }
-  function matrix(gl, location, transpose, data, dimension) {
+  function matrix(gl, location, transpose, data, dimension, argumentCount) {
     const s = context(gl);
-    if (!alive(s)) return;
-    const target = uniform(s, location);
+    if (argumentCount < 3) throw new TypeError('Missing uniform matrix arguments');
+    if (location != null && objectData(location)?.kind !== 'UniformLocation') throw new TypeError('Expected WebGLUniformLocation');
+    transpose = !!transpose;
+    const values = uniformFloatValues(s, data);
+    if (!values || !alive(s)) return;
+    const count = uniformComponentCount(values);
+    if (!count) { error(s, INVALID_VALUE); return; }
+    const target = uniform(s, location ?? null);
     if (!target) return;
-    if (transpose) { error(s, INVALID_VALUE); return; }
-    const values = Array.from(data, Number);
-    if (!values.length) return;
-    if (values.length % (dimension * dimension) || values.length > 4096) { error(s, INVALID_VALUE); return; }
-    invoke(s, named(34, objectData(target.program).id, target.name, [words([dimension, 0, values.length]), words(values, true)]));
+    if (transpose || count % (dimension * dimension)) { error(s, INVALID_VALUE); return; }
+    invoke(s, named(34, objectData(target.program).id, target.name, [words([dimension, 0, count]), words(values, true)]));
   }
   class WebGLRenderingContext {
     constructor(key, state) {
@@ -799,17 +837,17 @@ const __obscuraCreateWebGL = (() => {
     uniform2iv(location, values) { uniformIntegers(this, location, 2, values, arguments.length, true); }
     uniform3iv(location, values) { uniformIntegers(this, location, 3, values, arguments.length, true); }
     uniform4iv(location, values) { uniformIntegers(this, location, 4, values, arguments.length, true); }
-    uniform1f(location, x) { uniformFloats(this, location, 1, [x]); }
-    uniform2f(location, x, y) { uniformFloats(this, location, 2, [x, y]); }
-    uniform3f(location, x, y, z) { uniformFloats(this, location, 3, [x, y, z]); }
-    uniform4f(location, x, y, z, w) { uniformFloats(this, location, 4, [x, y, z, w]); }
-    uniform1fv(location, values) { uniformFloats(this, location, 1, values); }
-    uniform2fv(location, values) { uniformFloats(this, location, 2, values); }
-    uniform3fv(location, values) { uniformFloats(this, location, 3, values); }
-    uniform4fv(location, values) { uniformFloats(this, location, 4, values); }
-    uniformMatrix2fv(location, transpose, values) { matrix(this, location, transpose, values, 2); }
-    uniformMatrix3fv(location, transpose, values) { matrix(this, location, transpose, values, 3); }
-    uniformMatrix4fv(location, transpose, values) { matrix(this, location, transpose, values, 4); }
+    uniform1f(location, x) { uniformFloats(this, location, 1, [x], arguments.length, false); }
+    uniform2f(location, x, y) { uniformFloats(this, location, 2, [x, y], arguments.length, false); }
+    uniform3f(location, x, y, z) { uniformFloats(this, location, 3, [x, y, z], arguments.length, false); }
+    uniform4f(location, x, y, z, w) { uniformFloats(this, location, 4, [x, y, z, w], arguments.length, false); }
+    uniform1fv(location, values) { uniformFloats(this, location, 1, values, arguments.length, true); }
+    uniform2fv(location, values) { uniformFloats(this, location, 2, values, arguments.length, true); }
+    uniform3fv(location, values) { uniformFloats(this, location, 3, values, arguments.length, true); }
+    uniform4fv(location, values) { uniformFloats(this, location, 4, values, arguments.length, true); }
+    uniformMatrix2fv(location, transpose, values) { matrix(this, location, transpose, values, 2, arguments.length); }
+    uniformMatrix3fv(location, transpose, values) { matrix(this, location, transpose, values, 3, arguments.length); }
+    uniformMatrix4fv(location, transpose, values) { matrix(this, location, transpose, values, 4, arguments.length); }
     createBuffer() { return create(this, 'Buffer', 18); }
     bindBuffer(target, buffer) {
       const s = context(this); if (!alive(s)) return;
@@ -988,8 +1026,8 @@ const __obscuraCreateWebGL = (() => {
       if ((mask >>> 0) & ~(0x4000 | 0x0100 | 0x0400)) { error(s, INVALID_VALUE); return; }
       if (invoke(s, command(70, [mask]))?.ok) damage(s);
     }
-    viewport(x, y, width, height) { rectangle(this, 33, x, y, width, height); }
-    scissor(x, y, width, height) { rectangle(this, 53, x, y, width, height); }
+    viewport(x, y, width, height) { rectangle(this, 33, x, y, width, height, arguments.length); }
+    scissor(x, y, width, height) { rectangle(this, 53, x, y, width, height, arguments.length); }
     enable(capability) { enable(this, capability, true, arguments.length); }
     disable(capability) { enable(this, capability, false, arguments.length); }
     isEnabled(capability) {
@@ -1020,7 +1058,10 @@ const __obscuraCreateWebGL = (() => {
       invoke(s, command(50, [rgb, alpha]));
     }
     pixelStorei(pname, value) {
-      const s = context(this); if (!alive(s)) return;
+      const s = context(this);
+      if (arguments.length < 2) throw new TypeError('Missing pixel storage arguments');
+      pname >>>= 0; value |= 0;
+      if (!alive(s)) return;
       if (pname === 0x9240) s.unpackFlip = !!value;
       else if (pname === 0x9241) s.unpackPremultiply = !!value;
       else if (pname === 0x9243 && [0, 0x9244].includes(value)) s.unpackColorSpace = value;
@@ -1029,8 +1070,11 @@ const __obscuraCreateWebGL = (() => {
     }
     createTexture() { return create(this, 'Texture', 24); }
     activeTexture(value) {
-      const s = context(this); if (!alive(s)) return;
-      if (!Number.isInteger(value) || value < 0x84c0 || value >= 0x84c0 + s.maxTextureUnits) { error(s, INVALID_ENUM); return; }
+      const s = context(this);
+      if (arguments.length < 1) throw new TypeError('Missing texture unit');
+      value >>>= 0;
+      if (!alive(s)) return;
+      if (value < 0x84c0 || value >= 0x84c0 + s.maxTextureUnits) { error(s, INVALID_ENUM); return; }
       s.activeTexture = value - 0x84c0;
     }
     bindTexture(target, texture) {
@@ -1168,10 +1212,11 @@ const __obscuraCreateWebGL = (() => {
     readPixels(x, y, width, height, format, type, pixels) {
       const s = context(this);
       if (arguments.length < 7) throw new TypeError('Missing pixel readback arguments');
+      x |= 0; y |= 0; width |= 0; height |= 0; format >>>= 0; type >>>= 0;
       if (pixels != null && !isArrayBufferView(pixels)) throw new TypeError('Expected an ArrayBufferView');
       if (!alive(s)) return;
       if (format !== 0x1908 || type !== 0x1401) { error(s, INVALID_ENUM); return; }
-      if (pixels == null || width < 0 || height < 0 || !Number.isInteger(width) || !Number.isInteger(height)) { error(s, INVALID_VALUE); return; }
+      if (pixels == null || width < 0 || height < 0) { error(s, INVALID_VALUE); return; }
       const kind = typedArrayKind(pixels);
       if (kind !== 'Uint8Array' && kind !== 'Uint8ClampedArray') { error(s, INVALID_OPERATION); return; }
       const row = width * 4, stride = Math.ceil(row / s.packAlignment) * s.packAlignment;
@@ -1236,10 +1281,13 @@ const __obscuraCreateWebGL = (() => {
     if (!alive(s) || !indexValid(s, index)) return;
     if (invoke(s, command(22, [index, +enabled]))?.ok) { if (enabled) s.enabledAttributes.add(index); else s.enabledAttributes.delete(index); }
   }
-  function rectangle(gl, op, x, y, width, height) {
-    const s = context(gl); if (!alive(s)) return;
-    if (width < 0 || height < 0 || width > 0x7fffffff || height > 0x7fffffff) { error(s, INVALID_VALUE); return; }
-    invoke(s, command(op, [x | 0, y | 0, width, height]));
+  function rectangle(gl, op, x, y, width, height, argumentCount) {
+    const s = context(gl);
+    if (argumentCount < 4) throw new TypeError('Missing rectangle arguments');
+    x |= 0; y |= 0; width |= 0; height |= 0;
+    if (!alive(s)) return;
+    if (width < 0 || height < 0) { error(s, INVALID_VALUE); return; }
+    invoke(s, command(op, [x, y, width, height]));
   }
   function capabilityValid(capability) {
     switch (capability) {

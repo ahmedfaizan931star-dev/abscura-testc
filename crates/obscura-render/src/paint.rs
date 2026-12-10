@@ -4518,6 +4518,7 @@ fn paint_canvas_background(
                 None,
                 crate::ResolvedBorderRadii::default(),
                 None,
+                None,
             );
         }
     }
@@ -5443,6 +5444,7 @@ fn paint_laid_dom_scrolled(
                             None,
                             None,
                             background.clip_radii,
+                            None,
                             background_mask,
                         );
                     }
@@ -5520,18 +5522,7 @@ fn paint_laid_dom_scrolled(
                 // object-fit operate on the content box, never the padding or
                 // border box. Keep padding available for the element's own
                 // background and inset the rounded clip to the same edge.
-                let content_insets = crate::Sides {
-                    top: style.border.top + style.padding.top,
-                    right: style.border.right + style.padding.right,
-                    bottom: style.border.bottom + style.padding.bottom,
-                    left: style.border.left + style.padding.left,
-                };
-                let content_rect = crate::Rect {
-                    x: rect.x + content_insets.left,
-                    y: rect.y + content_insets.top,
-                    width: (rect.width - content_insets.left - content_insets.right).max(0.0),
-                    height: (rect.height - content_insets.top - content_insets.bottom).max(0.0),
-                };
+                let (content_rect, content_insets) = replaced_content_box(&rect, style);
                 let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
                 paint_canvas_surface(
                     surface,
@@ -5553,25 +5544,27 @@ fn paint_laid_dom_scrolled(
 
         if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
             if let Some(source) = selected_images.get(&nid) {
-                // `visible_rect` is the border box already intersected with the
-                // ancestor overflow clip: the raster must not paint past it (a
-                // half-scrolled carousel slide's image otherwise bleeds over
-                // the viewport edge).
+                // Images and video posters use the same content-box geometry
+                // as canvas. Preserve authored padding and borders, and resolve
+                // object-fit/object-position inside the content box.
+                let (content_rect, content_insets) = replaced_content_box(&rect, style);
+                let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
                 let failed = name.local.as_ref() == "img"
                     && style.content_image.is_none()
                     && image_cache.failed_html_image(tree, nid, &source.resolved_url, source.profile);
                 let painted = !failed && paint_image(
                     &source.resolved_url,
                     None,
-                    &rect,
-                    &visible_rect,
+                    &content_rect,
+                    &content_visible,
                     style.object_fit,
                     style.object_position,
                     &mut pixmap,
                     image_cache,
                     Some(source.profile),
                     None,
-                    radius,
+                    radius.inset(content_insets),
+                    Some(&content_rect),
                     element_clip_mask,
                 );
                 // Fall back when the image itself did not paint, following
@@ -6391,6 +6384,7 @@ fn paint_inline_fragment_decorations(
                     None,
                     None,
                     background.clip_radii,
+                    None,
                     background_mask.as_ref(),
                 );
             }
@@ -9931,6 +9925,7 @@ fn paint_in_flow_generated_box(
                 None,
                 None,
                 background.clip_radii,
+                None,
                 background_mask.as_ref(),
             );
         }
@@ -10172,6 +10167,7 @@ fn paint_positioned_pseudo(
                 None,
                 None,
                 background.clip_radii,
+                None,
                 background_mask.as_ref(),
             );
         }
@@ -10643,6 +10639,72 @@ fn length_to_px(len: &str, viewport_width: f32) -> Option<f32> {
     num(&t)
 }
 
+/// The layout rectangle is a border box. Replaced bitmap pixels belong to
+/// the content box, including when box-sizing is border-box.
+fn replaced_content_box(
+    rect: &crate::Rect,
+    style: &crate::LayoutStyle,
+) -> (crate::Rect, crate::Sides<f32>) {
+    let insets = crate::Sides {
+        top: style.border.top + style.padding.top,
+        right: style.border.right + style.padding.right,
+        bottom: style.border.bottom + style.padding.bottom,
+        left: style.border.left + style.padding.left,
+    };
+    (crate::Rect {
+        x: rect.x + insets.left,
+        y: rect.y + insets.top,
+        width: (rect.width - insets.left - insets.right).max(0.0),
+        height: (rect.height - insets.top - insets.bottom).max(0.0),
+    }, insets)
+}
+
+/// Keep the element's rounded shape anchored to its original box. Rounding an
+/// ancestor-clipped intersection would invent new corners at scrollport edges.
+fn image_clip_mask(
+    pixmap: &Pixmap,
+    rounded_rect: &crate::Rect,
+    visible_rect: &crate::Rect,
+    dest: &crate::Rect,
+    radii: crate::ResolvedBorderRadii,
+    extra_clip: Option<&tiny_skia::Mask>,
+) -> Option<tiny_skia::Mask> {
+    let has_radius = !radii.is_zero();
+    let needs_box_clip = dest.x < visible_rect.x
+        || dest.y < visible_rect.y
+        || dest.x + dest.width > visible_rect.x + visible_rect.width
+        || dest.y + dest.height > visible_rect.y + visible_rect.height;
+    if !has_radius && !needs_box_clip {
+        return extra_clip.cloned();
+    }
+    let mut clip = if has_radius {
+        intersect_clip_masks(
+            rounded_box_clip_mask_radii(pixmap.width(), pixmap.height(), rounded_rect, radii),
+            extra_clip,
+        )
+    } else {
+        extra_clip.cloned()
+    };
+    if needs_box_clip {
+        let mut builder = PathBuilder::new();
+        if let Some(rect) = Rect::from_xywh(
+            visible_rect.x, visible_rect.y, visible_rect.width, visible_rect.height,
+        ) {
+            builder.push_rect(rect);
+        }
+        match (clip.as_mut(), builder.finish()) {
+            (Some(mask), Some(path)) => {
+                mask.intersect_path(&path, FillRule::Winding, true, Transform::identity());
+            }
+            (None, _) => {
+                clip = box_clip_mask(pixmap.width(), pixmap.height(), visible_rect);
+            }
+            _ => {}
+        }
+    }
+    clip
+}
+
 fn paint_canvas_surface(
     surface: CanvasSurface<'_>,
     rect: &crate::Rect,
@@ -10694,50 +10756,9 @@ fn paint_canvas_surface(
         return false;
     }
 
-    let has_radius = !clip_radius.is_zero();
-    let needs_box_clip = has_radius
-        || dest.width > visible_rect.width + 0.5
-        || dest.height > visible_rect.height + 0.5
-        || dest.x < visible_rect.x - 0.5
-        || dest.y < visible_rect.y - 0.5;
-    let mut clip = extra_clip.cloned();
-    if needs_box_clip {
-        let path = if has_radius {
-            rounded_rect_path_radii(
-                visible_rect.x,
-                visible_rect.y,
-                visible_rect.width,
-                visible_rect.height,
-                clip_radius,
-            )
-        } else {
-            Rect::from_xywh(
-                visible_rect.x,
-                visible_rect.y,
-                visible_rect.width,
-                visible_rect.height,
-            )
-            .and_then(|rect| {
-                let mut builder = PathBuilder::new();
-                builder.push_rect(rect);
-                builder.finish()
-            })
-        };
-        match (clip.as_mut(), path) {
-            (Some(mask), Some(path)) => {
-                mask.intersect_path(&path, FillRule::Winding, true, Transform::identity())
-            }
-            (None, _) => {
-                clip = rounded_box_clip_mask_radii(
-                    pixmap.width(),
-                    pixmap.height(),
-                    visible_rect,
-                    clip_radius,
-                );
-            }
-            _ => {}
-        }
-    }
+    let clip = image_clip_mask(
+        pixmap, rect, visible_rect, &dest, clip_radius, extra_clip,
+    );
 
     let transform = Transform::from_row(
         dest.width / surface.width as f32,
@@ -10773,6 +10794,7 @@ fn paint_image(
     profile: Option<ImageRequestProfile>,
     transform: Option<crate::Affine2>,
     clip_radius: crate::ResolvedBorderRadii,
+    rounded_clip_rect: Option<&crate::Rect>,
     extra_clip: Option<&tiny_skia::Mask>,
 ) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -10845,54 +10867,15 @@ fn paint_image(
     };
     let Some(content) = content else { return false };
 
-    // The raster may not paint past `visible_rect` (the border box already
-    // intersected with the ancestor overflow clip): `Cover`/`None` can size
+    // The raster may not paint past `visible_rect` (the content or background
+    // clip box intersected with ancestor overflow): `Cover`/`None` can size
     // the image past the box, and an ancestor clip can cut into the box
     // itself. Only the fully-inside case takes the unmasked fast path.
-    let has_radius = !clip_radius.is_zero();
-    let needs_box_clip = has_radius
-        || dest.width > visible_rect.width + 0.5
-        || dest.height > visible_rect.height + 0.5
-        || dest.x < visible_rect.x - 0.5
-        || dest.y < visible_rect.y - 0.5;
-    let mut clip = extra_clip.cloned();
-    if needs_box_clip {
-        let path = if has_radius {
-            rounded_rect_path_radii(
-                visible_rect.x,
-                visible_rect.y,
-                visible_rect.width,
-                visible_rect.height,
-                clip_radius,
-            )
-        } else {
-            Rect::from_xywh(
-                visible_rect.x,
-                visible_rect.y,
-                visible_rect.width,
-                visible_rect.height,
-            )
-            .and_then(|rect| {
-                let mut builder = PathBuilder::new();
-                builder.push_rect(rect);
-                builder.finish()
-            })
-        };
-        match (clip.as_mut(), path) {
-            (Some(mask), Some(path)) => {
-                mask.intersect_path(&path, FillRule::Winding, true, Transform::identity())
-            }
-            (None, _) => {
-                clip = rounded_box_clip_mask_radii(
-                    pixmap.width(),
-                    pixmap.height(),
-                    visible_rect,
-                    clip_radius,
-                );
-            }
-            _ => {}
-        }
-    }
+    let clip = image_clip_mask(
+        pixmap, rounded_clip_rect.unwrap_or(visible_rect), visible_rect, &dest,
+        clip_radius, extra_clip,
+    );
+
     let base = transform
         .map(|transform| {
             Transform::from_row(
@@ -14926,7 +14909,7 @@ mod tests {
                 let mut surface = Pixmap::new(12, 18).unwrap();
                 assert!(paint_image(src, Some(base), &rect, &rect, crate::ObjectFit::Fill,
                     crate::ObjectPosition::default(), &mut surface, cache, profile, None,
-                    crate::ResolvedBorderRadii::default(), None));
+                    crate::ResolvedBorderRadii::default(), None, None));
                 surface
             };
             let relative = draw("../images/image.png", &mut cache);
@@ -15013,7 +14996,7 @@ mod tests {
             assert!(paint_image(url, None, &rect, &clip, crate::ObjectFit::Cover,
                 crate::ObjectPosition::default(), &mut surface, cache,
                 Some(ImageRequestProfile::NoCorsInclude), None,
-                crate::ResolvedBorderRadii::default(), None));
+                crate::ResolvedBorderRadii::default(), None, None));
             surface
         };
         let cold = draw(&mut cache);
@@ -20345,6 +20328,7 @@ mod tests {
             None,
             None,
             crate::ResolvedBorderRadii::default(),
+            None,
             None,
         ));
         assert_eq!(

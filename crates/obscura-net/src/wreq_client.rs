@@ -18,7 +18,8 @@ use url::Url;
 use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
-    same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
+    same_site_context, serialized_request_origin, strip_cross_origin_headers, strip_request_body_headers,
+    validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
     BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
 };
@@ -199,7 +200,7 @@ async fn send_get_with_connection_reset_retry(
 
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
-    client: wreq::Client,
+    client: Result<wreq::Client, ObscuraNetError>,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
@@ -230,6 +231,26 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        Self {
+            client: Self::build_client(proxy_url, allow_private_network),
+            allow_private_network,
+            allow_file_access: false,
+            block_trackers: tracker_blocking_enabled(
+                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
+            ),
+            cookie_jar,
+            extra_headers: RwLock::new(HashMap::new()),
+            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            user_agent: None,
+            user_agent_hints: None,
+        }
+    }
+
+    fn build_client(
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+    ) -> Result<wreq::Client, ObscuraNetError> {
+        let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
         let emulation_opts = wreq_util::Emulation::builder()
             .profile(wreq_util::Profile::Chrome145)
             .platform(wreq_util::Platform::Windows)
@@ -287,27 +308,17 @@ impl StealthHttpClient {
             }
         }
 
-        if let Some(proxy) = proxy_url {
-            if let Ok(p) = wreq::Proxy::all(proxy) {
-                builder = builder.proxy(p);
-            }
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy);
         }
 
-        let client = builder.build().expect("failed to build wreq stealth client");
+        builder
+            .build()
+            .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
+    }
 
-        StealthHttpClient {
-            client,
-            allow_private_network,
-            allow_file_access: false,
-            block_trackers: tracker_blocking_enabled(
-                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
-            ),
-            cookie_jar,
-            extra_headers: RwLock::new(HashMap::new()),
-            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            user_agent: None,
-            user_agent_hints: None,
-        }
+    fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
+        self.client.as_ref().map_err(Clone::clone)
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
@@ -388,7 +399,7 @@ impl StealthHttpClient {
 
     async fn fetch_request(
         &self, url: &Url, request: ResourceRequest, callbacks: Option<&CallbackRegistry>,
-        method: &str, mut body: Option<Vec<u8>>, mut request_headers: Option<HashMap<String, String>>,
+        method: &str, mut body: Option<Vec<u8>>, request_headers: Option<HashMap<String, String>>,
     ) -> Result<Response, ObscuraNetError> {
         let mut method = wreq::Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
@@ -413,6 +424,12 @@ impl StealthHttpClient {
         }
 
         let mut redirects = Vec::new();
+        // Defaults are request-local so a redirect cannot restore stripped
+        // credentials or body headers from the shared client configuration.
+        let mut request_headers = match request_headers {
+            Some(headers) => headers,
+            None => self.extra_headers.read().await.clone(),
+        };
         let mut redirect_tainted = false;
         let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
         let mut request_callback_fired = false;
@@ -421,7 +438,7 @@ impl StealthHttpClient {
         // 21 requests, so the 20th hop is followed and only the 21st fails.
         for _ in 0..=20 {
             validate_request_mode(&request, &current_url)?;
-            let mut req = self.client.request(method.clone(), current_url.as_str());
+            let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
             req = req
                 .header("accept", request.accept())
@@ -455,9 +472,7 @@ impl StealthHttpClient {
                 req = req.header("Cookie", &cookie_header);
             }
 
-            let extra_headers = self.extra_headers.read().await;
-            let supplied = request_headers.as_ref();
-            let effective_headers = supplied.unwrap_or(&extra_headers);
+            let effective_headers = &request_headers;
             let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
             if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
                 let computed_hints = header_ua.map(chrome_client_hints);
@@ -494,7 +509,6 @@ impl StealthHttpClient {
                 }
                 req = req.body(bytes.clone());
             }
-            drop(extra_headers);
             if !request_callback_fired {
                 if let Some(callbacks) = callbacks {
                     callbacks.fire_request(&request_info).await;
@@ -551,19 +565,14 @@ impl StealthHttpClient {
                     redirect_tainted |=
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-                        }
+                        strip_cross_origin_headers(&mut request_headers);
                     }
                     redirects.push(current_url.clone());
                     current_url = next_url;
                     if (status.as_u16() == 303 && method != wreq::Method::GET && method != wreq::Method::HEAD)
                         || (matches!(status.as_u16(), 301 | 302) && method == wreq::Method::POST) {
                         method = wreq::Method::GET; body = None;
-                        if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
-                                "content-type" | "content-encoding" | "content-language" | "content-location" | "content-length"));
-                        }
+                        strip_request_body_headers(&mut request_headers);
                     }
                     continue;
                 }
@@ -662,7 +671,7 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client.request(req_method, url.as_str());
+        let mut req = self.client()?.request(req_method, url.as_str());
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -777,8 +786,8 @@ mod tests {
         }
         for blocked in [true, false] {
             let mut client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-            client.client = wreq::Client::builder().no_proxy()
-                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap();
+            client.client = Ok(wreq::Client::builder().no_proxy()
+                .dns_resolver(Arc::new(Resolver(blocked))).build().unwrap());
             let error = client.fetch(&Url::parse("http://policy.example.test/").unwrap()).await.unwrap_err();
             assert_eq!(matches!(error, ObscuraNetError::Blocked(_)), blocked, "{error}");
         }
@@ -1097,7 +1106,7 @@ mod tests {
     async fn stealth_post_does_not_retry_connection_reset() {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
-            client: wreq::Client::builder().no_proxy().build().unwrap(),
+            client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,

@@ -233,3 +233,37 @@ fn webgl_private_records_do_not_invoke_inherited_object_setters() {
         "failure":null,"result":[4,[255,0,0,255],true,0]
     }));
 }
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn borrowed_float_uniforms_use_intrinsic_views_and_method_realm_errors() {
+    let mut runtime = paired_runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const rows=[];
+        for(const [api,gl,methodRealm] of [
+            [WebGLRenderingContext.prototype,childGL,globalThis],
+            [child.WebGLRenderingContext.prototype,parentGL,child]
+        ]){
+            const p=gl.createProgram();
+            for(const [type,source] of [
+                [gl.VERTEX_SHADER,'uniform mat4 transform; void main(){gl_Position=transform*vec4(0.,0.,0.,1.);gl_PointSize=2.;}'],
+                [gl.FRAGMENT_SHADER,'precision mediump float; uniform vec4 color; void main(){gl_FragColor=color;}']
+            ]){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);gl.attachShader(p,s);}
+            gl.linkProgram(p);gl.useProgram(p);
+            const color=gl.getUniformLocation(p,'color'),matrix=gl.getUniformLocation(p,'transform');
+            const values=new methodRealm.Float32Array([99,0,1,0,1,99]).subarray(1,5);
+            values[methodRealm.Symbol.iterator]=()=>{throw Error('typed array iterator consulted');};
+            Object.defineProperties(values,{length:{value:4097},buffer:{value:null},byteLength:{value:0},byteOffset:{value:0}});
+            api.uniform4fv.call(gl,color,values);
+            api.uniformMatrix4fv.call(gl,matrix,false,new methodRealm.Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]));
+            gl.drawArrays(gl.POINTS,0,1);const pixel=new Uint8Array(4);gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+            const errors=[];
+            for(const fn of [()=>api.uniform4f.call(gl,null),()=>api.uniform4f.call(gl,null,1n,0,0,1),
+                ()=>api.uniformMatrix4fv.call(gl,null,false,null),()=>api.uniform4fv.call({},null,values)]){
+                try{fn();errors.push(false);}catch(e){errors.push(e instanceof methodRealm.TypeError);}
+            }
+            rows.push([Array.from(pixel),errors,gl.getError(),gl.isContextLost()]);
+        }
+        return rows;
+    })()"#).unwrap(),json!([[[0,255,0,255],[true,true,true,true],0,false],[[0,255,0,255],[true,true,true,true],0,false]]));
+}
